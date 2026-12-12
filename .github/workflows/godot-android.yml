@@ -1,0 +1,112 @@
+name: Build Godot Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'GodotPort/**'
+      - '.github/workflows/godot-android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: godot-android-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Export installable Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install Godot 4.5.1 and Android export templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_VERSION="4.5.1"
+          mkdir -p "$RUNNER_TEMP/godot"
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip" -o "$RUNNER_TEMP/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          GODOT_BIN="$(find "$RUNNER_TEMP/godot" -maxdepth 1 -type f -name 'Godot_v4.5.1-stable_linux.x86_64' | head -n 1)"
+          test -n "$GODOT_BIN"
+          chmod +x "$GODOT_BIN"
+          echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
+
+          curl -fsSL "https://github.com/godotengine/godot/releases/download/4.5.1-stable/Godot_v4.5.1-stable_export_templates.tpz" -o "$RUNNER_TEMP/templates.tpz"
+          mkdir -p "$RUNNER_TEMP/templates-unpacked"
+          unzip -q "$RUNNER_TEMP/templates.tpz" -d "$RUNNER_TEMP/templates-unpacked"
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.5.1.stable"
+          mkdir -p "$TEMPLATE_DIR"
+          cp "$RUNNER_TEMP/templates-unpacked/templates/"* "$TEMPLATE_DIR/"
+          printf '4.5.1.stable' > "$TEMPLATE_DIR/version.txt"
+          test -s "$TEMPLATE_DIR/android_debug.apk"
+          test -s "$TEMPLATE_DIR/android_release.apk"
+
+      - name: Configure Godot Android SDK paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          EOF
+
+      - name: Import and validate Godot project
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$GODOT_BIN" --headless --editor --path GodotPort --import --quit
+
+      - name: Export ARM64 Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p GodotPort/build
+          "$GODOT_BIN" --headless --path GodotPort --export-debug "Android" "$GITHUB_WORKSPACE/GodotPort/build/3D-Driving-Simulator.apk"
+          test -s GodotPort/build/3D-Driving-Simulator.apk
+          unzip -t GodotPort/build/3D-Driving-Simulator.apk >/dev/null
+          echo "APK created: $(du -h GodotPort/build/3D-Driving-Simulator.apk | cut -f1)"
+
+      - name: Upload installable APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3D-Driving-Simulator-Android-APK
+          path: GodotPort/build/3D-Driving-Simulator.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish APK to GitHub prerelease
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: godot-android-v1.0.0
+          name: 3D Driving Simulator — Android
+          prerelease: true
+          make_latest: false
+          files: GodotPort/build/3D-Driving-Simulator.apk
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
