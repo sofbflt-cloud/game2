@@ -168,10 +168,10 @@ func _build_city() -> void:
 				for side in [-1.0, 1.0]:
 					for col in range(2):
 						var wx := base_x + (float(col) - 0.5) * width * 0.42
-						var wz := base_z + side * (depth * 0.5 + 0.035)
+						var wz: float = base_z + float(side) * (depth * 0.5 + 0.035)
 						_add_box(self, Vector3(wx, wy, wz), Vector3(width * 0.25, 1.35, 0.07), glass)
 				for side_x in [-1.0, 1.0]:
-					var sx := base_x + side_x * (width * 0.5 + 0.035)
+					var sx: float = base_x + float(side_x) * (width * 0.5 + 0.035)
 					_add_box(self, Vector3(sx, wy, base_z), Vector3(0.07, 1.35, depth * 0.24), glass)
 
 	for i in range(24):
