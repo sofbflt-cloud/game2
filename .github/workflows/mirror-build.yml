@@ -1,0 +1,232 @@
+name: Mirror source and build 3D Driving APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      refresh_source:
+        description: Re-download the original source snapshot (overwrites project edits)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: 3d-driving-android
+  cancel-in-progress: false
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Detect first import or requested refresh
+        id: sync-check
+        env:
+          EVENT_NAME: \${{ github.event_name }}
+          REFRESH_SOURCE: \${{ inputs.refresh_source }}
+        shell: bash
+        run: |
+          if [[ ! -f ProjectSettings/ProjectVersion.txt ]] || [[ "$REFRESH_SOURCE" == "true" && "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import exact 3D Driving source snapshot
+        if: steps.sync-check.outputs.needed == 'true'
+        env:
+          SOURCE_URL: https://codeload.github.com/Tritone1/3ddriving/zip/cd85b89b7e9e47daaf4f6cb9bb3b227d6e550cd3
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/driving-source"
+          curl --fail --location --retry 3 "$SOURCE_URL" -o "$RUNNER_TEMP/driving-source.zip"
+          unzip -q "$RUNNER_TEMP/driving-source.zip" -d "$RUNNER_TEMP/driving-source"
+          SOURCE_DIR="$(find "$RUNNER_TEMP/driving-source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -n "$SOURCE_DIR"
+          rsync -a --delete \
+            --exclude='.git/' \
+            --exclude='.github/workflows/mirror-build.yml' \
+            --exclude='UNITY_CI_SETUP.md' \
+            --exclude='Assets/DrivingSim/Editor/AndroidCiBuild.cs' \
+            "$SOURCE_DIR/" "$GITHUB_WORKSPACE/"
+
+      - name: Add reproducible Android build entry point
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Assets/DrivingSim/Editor
+          cat > Assets/DrivingSim/Editor/AndroidCiBuild.cs <<'CS'
+          #if UNITY_EDITOR
+          using System;
+          using System.IO;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build;
+          using UnityEditor.Build.Reporting;
+          using UnityEngine;
+
+          namespace DrivingSim.Editor
+          {
+              public static class AndroidCiBuild
+              {
+                  public static void Build()
+                  {
+                      DemoContentBuilder.CreateDemoContent();
+                      AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+
+                      // Apply the included PBR city, street and station assets to the generated demo.
+                      RealisticArtInstaller.ApplyRealisticArt();
+                      AssetDatabase.SaveAssets();
+                      AssetDatabase.Refresh();
+
+                      const string demoScene = "Assets/DrivingSim/Scenes/Demo.unity";
+                      const string garageScene = "Assets/DrivingSim/Scenes/Garage.unity";
+                      if (!File.Exists(demoScene) || !File.Exists(garageScene))
+                          throw new FileNotFoundException("Generated Demo/Garage scenes are missing.");
+
+                      EditorBuildSettings.scenes = new[]
+                      {
+                          new EditorBuildSettingsScene(demoScene, true),
+                          new EditorBuildSettingsScene(garageScene, true)
+                      };
+
+                      if (!EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.Android, BuildTarget.Android))
+                          throw new InvalidOperationException("Could not switch Unity to the Android build target.");
+
+                      PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
+                      PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+                      PlayerSettings.defaultInterfaceOrientation = UIOrientation.LandscapeLeft;
+                      PlayerSettings.applicationIdentifier = "com.sofbflt.drivingsim";
+                      PlayerSettings.productName = "3D Driving Simulator";
+                      EditorUserBuildSettings.buildAppBundle = false;
+
+                      const string outputPath = "build/Android/3D-Driving.apk";
+                      Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
+                      BuildReport report = BuildPipeline.BuildPlayer(
+                          EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray(),
+                          outputPath,
+                          BuildTarget.Android,
+                          BuildOptions.None
+                      );
+
+                      if (report.summary.result != BuildResult.Succeeded)
+                          throw new InvalidOperationException(
+                              $"Android APK build failed: {report.summary.result}; errors: {report.summary.totalErrors}."
+                          );
+
+                      Debug.Log($"DRIVING_SIM_ANDROID_APK_READY: {Path.GetFullPath(outputPath)} ({report.summary.totalSize} bytes)");
+                  }
+              }
+          }
+          #endif
+          CS
+
+          cat > UNITY_CI_SETUP.md <<'DOC'
+          # Unity Android CI setup
+
+          The game2 repository contains the Unity 6.0.75f1 project. GitHub Actions can build its Android ARM64 test APK after Unity is activated.
+
+          ## One-time setup (Unity Personal)
+
+          1. On your own computer, open Unity Hub and sign in to your Unity account.
+          2. In Unity Hub > Preferences/Settings > Licenses, activate Get a free Personal license.
+          3. Locate the generated Unity_lic.ulf file:
+             - Windows: C:\ProgramData\Unity\Unity_lic.ulf
+             - macOS: /Library/Application Support/Unity/Unity_lic.ulf
+             - Linux: ~/.local/share/unity3d/Unity/Unity_lic.ulf
+          4. In this GitHub repository, open Settings > Secrets and variables > Actions and add:
+             - UNITY_LICENSE: the complete text content of Unity_lic.ulf
+             - UNITY_EMAIL: the email address for your Unity account
+             - UNITY_PASSWORD: your Unity account password
+          5. Never put these values in source files, issues or commits. Do not send them in chat.
+          6. After the three secrets are saved, open Actions > Mirror source and build 3D Driving APK > Run workflow.
+
+          GameCI's current Personal-license instructions require the .ulf content plus the Unity email and password. The workflow deliberately skips the build when those secrets are absent; it will not report a fake APK success.
+
+          ## Output
+
+          A successful run uploads 3D-Driving.apk as the 3d-driving-android-apk workflow artifact. It is a test/debug build, not a Play Store release.
+          DOC
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Import 3D Driving source and add Android CI build"
+            git push origin HEAD:main
+          fi
+
+      - name: Check Unity activation secrets
+        id: unity-license
+        shell: bash
+        env:
+          UNITY_LICENSE: \${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: \${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: \${{ secrets.UNITY_PASSWORD }}
+        run: |
+          if [[ -n "$UNITY_LICENSE" && -n "$UNITY_EMAIL" && -n "$UNITY_PASSWORD" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Unity license setup required"
+              echo
+              echo "The source has been imported. No APK was built because one or more Unity activation secrets are missing."
+              echo "Follow UNITY_CI_SETUP.md, add UNITY_LICENSE, UNITY_EMAIL and UNITY_PASSWORD under Settings > Secrets and variables > Actions, then run this workflow again."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build Android ARM64 APK with Unity
+        if: steps.unity-license.outputs.ready == 'true'
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: \${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: \${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: \${{ secrets.UNITY_PASSWORD }}
+        with:
+          unityVersion: 6000.0.75f1
+          targetPlatform: Android
+          buildMethod: DrivingSim.Editor.AndroidCiBuild.Build
+          buildsPath: build
+
+      - name: Save generated demo scenes and assets to the repository
+        if: success() && steps.unity-license.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add Assets/DrivingSim/Scenes Assets/DrivingSim/Prefabs Assets/DrivingSim/ScriptableObjects Assets/DrivingSim/Materials ProjectSettings/EditorBuildSettings.asset ProjectSettings/ProjectSettings.asset 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Generate Unity demo scenes and Android-ready content"
+            git push origin HEAD:main
+          fi
+
+      - name: Upload 3D Driving test APK
+        if: success() && steps.unity-license.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3d-driving-android-apk
+          path: build/Android/3D-Driving.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Unity setup instructions
+        if: steps.unity-license.outputs.ready != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: game2-unity-license-setup
+          path: UNITY_CI_SETUP.md
+          if-no-files-found: warn
+          retention-days: 30
